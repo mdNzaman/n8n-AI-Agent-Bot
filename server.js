@@ -5,6 +5,9 @@ const { App } = require("@slack/bolt");
 const Anthropic = require("@anthropic-ai/sdk");
 const OpenAI = require("openai");
 const { GoogleGenerativeAI } = require("@google/generative-ai");
+const https = require("https");
+const fs = require("fs");
+const path = require("path");
 
 const app = new App({
   token: process.env.SLACK_BOT_TOKEN,
@@ -171,6 +174,38 @@ Output format:
   }
 }
 
+async function getGeminiClarifications(sessionData) {
+  try {
+    const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
+    const model = genAI.getGenerativeModel({ model: "gemini-2.0-flash" });
+    const prompt = `You are a requirements analyst for building n8n workflows. Based on the user's current info, ask up to 3 short, specific clarification questions that remove ambiguity. If everything is clear, respond with "NONE".
+
+Context:
+- Description: ${sessionData.description}
+- Trigger: ${sessionData.trigger}
+- Services/APIs: ${sessionData.services}
+- Final Output: ${sessionData.output}
+- Constraints/Credentials: ${sessionData.constraints}
+
+Return format:
+1) question one
+2) question two
+3) question three`;
+    const res = await model.generateContent(prompt);
+    const text = res && res.response && res.response.text ? res.response.text() : '';
+    if (!text || text.trim().toUpperCase().includes('NONE')) return [];
+    const questions = text
+      .split(/\r?\n/)
+      .map((l) => l.replace(/^\s*\d+\)\s*/, '').trim())
+      .filter((l) => l.length > 0)
+      .slice(0, 3);
+    return questions;
+  } catch (e) {
+    console.error('gemini clarification error', e && e.message ? e.message : e);
+    return [];
+  }
+}
+
 // Respond to mentions to verify bot works
 app.event("app_mention", async ({ event, client, say, context }) => {
   try {
@@ -190,9 +225,63 @@ app.message(async ({ message, say }) => {
     // Only auto-respond in DMs
     if (message && message.channel_type === "im") {
       const userId = message.user;
-      const text = (message.text || "").trim();
+      let text = (message.text || "").trim();
 
-      const session = dmState.get(userId) || { step: 0, data: {} };
+      // If audio file attached, try to fetch and transcribe with Gemini
+      if (message.files && message.files.length > 0) {
+        const audioFile = message.files.find((f) =>
+          ["audio/mpeg", "audio/wav", "audio/x-wav", "audio/webm", "audio/mp4"].includes(f.mimetype)
+        );
+        if (audioFile && audioFile.url_private_download) {
+          try {
+            await say("Got your voice note. Transcribing...");
+            const transcript = await transcribeWithGemini(audioFile.url_private_download);
+            if (transcript) {
+              text = transcript;
+              await say(`Transcript: ${transcript.slice(0, 500)}`);
+            } else {
+              await say("Sorry, I couldn't transcribe the audio.");
+            }
+          } catch (te) {
+            console.error("transcription error", te);
+            await say("Transcription failed. Please try text for now.");
+          }
+        }
+      }
+
+      const session = dmState.get(userId) || { step: 0, data: {}, clarify: { queue: [], answers: [] } };
+
+      // Clarification follow-ups flow
+      if (session.step === 'clarify') {
+        // record answer to current question
+        session.clarify.answers.push(text);
+        const nextIdx = session.clarify.answers.length;
+        if (nextIdx < session.clarify.queue.length) {
+          dmState.set(userId, session);
+          await say(session.clarify.queue[nextIdx]);
+          return;
+        }
+        // merge answers into notes and continue to plan
+        session.data.notes = (session.data.notes || '') + '\nClarifications: ' + session.clarify.queue.map((q, i) => `Q: ${q} A: ${session.clarify.answers[i] || ''}`).join(' | ');
+        session.step = 6; // proceed to plan generation
+        dmState.set(userId, session);
+        await say("Thanks! I have all the details. Generating your plan...");
+        try {
+          const plan = await generateN8nPlan(session.data);
+          const summary = `Summary:\n- Description: ${session.data.description}\n- Trigger: ${session.data.trigger}\n- Services: ${session.data.services}\n- Output: ${session.data.output}\n- Constraints: ${session.data.constraints}`;
+          await say(summary);
+          const chunks = [];
+          const chunkSize = 3500;
+          for (let i = 0; i < plan.length; i += chunkSize) chunks.push(plan.slice(i, i + chunkSize));
+          for (const chunk of chunks) await say(chunk);
+        } catch (e) {
+          console.error('plan error post-clarify', e);
+          await say('Sorry, I had trouble generating the plan. Please try again.');
+        } finally {
+          dmState.delete(userId);
+        }
+        return;
+      }
 
       if (session.step === 0) {
         session.step = 1;
@@ -200,6 +289,77 @@ app.message(async ({ message, say }) => {
         await say("Great! Briefly describe the AI Agent you want in n8n.");
         return;
       }
+
+async function transcribeWithGemini(fileUrl) {
+  const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
+  const model = genAI.getGenerativeModel({ model: "gemini-2.0-flash" });
+  const fileBytes = await fetchSlackPrivateFile(fileUrl);
+  if (!fileBytes) return null;
+  const mimeType = "audio/mpeg"; // Slack may send mp3/webm/mp4; for simplicity
+  const content = [
+    { text: "Transcribe the following audio to plain text." },
+    {
+      inlineData: {
+        data: fileBytes.toString("base64"),
+        mimeType,
+      },
+    },
+  ];
+  const result = await model.generateContent({ contents: [{ role: "user", parts: content }] });
+  const out = result && result.response && result.response.text ? result.response.text() : null;
+  return out;
+}
+
+function fetchSlackPrivateFile(url) {
+  return new Promise((resolve, reject) => {
+    const opts = {
+      headers: { Authorization: `Bearer ${process.env.SLACK_BOT_TOKEN}` },
+    };
+    https
+      .get(url, opts, (res) => {
+        const data = [];
+        res
+          .on("data", (chunk) => data.push(chunk))
+          .on("end", () => resolve(Buffer.concat(data)))
+          .on("error", reject);
+      })
+      .on("error", reject);
+  });
+}
+
+function buildMinimalN8nWorkflow(data, planText) {
+  // Minimal valid n8n export structure with metadata and a placeholder node list
+  const now = new Date().toISOString();
+  return {
+    name: `AI Agent: ${truncateStr(data.description || 'workflow', 40)}`,
+    nodes: [
+      {
+        parameters: {},
+        id: "1",
+        name: "Start",
+        type: "n8n-nodes-base.manualTrigger",
+        typeVersion: 1,
+        position: [260, 300]
+      }
+    ],
+    connections: {},
+    active: false,
+    settings: {},
+    meta: {
+      templateCredsSetup: [],
+      instanceId: "",
+      createdAt: now,
+      planPreview: truncateStr(planText || '', 5000)
+    },
+    pinData: {}
+  };
+}
+
+function truncateStr(str, max) {
+  if (!str) return '';
+  if (str.length <= max) return str;
+  return str.slice(0, max - 3) + '...';
+}
 
       if (session.step === 1) {
         session.data.description = text;
@@ -241,28 +401,43 @@ app.message(async ({ message, say }) => {
 
       if (session.step === 5) {
         session.data.constraints = text;
+        // Ask Gemini for clarifications first
+        const questions = await getGeminiClarifications(session.data);
+        if (questions.length > 0) {
+          session.step = 'clarify';
+          session.clarify = { queue: questions, answers: [] };
+          dmState.set(userId, session);
+          await say("I have a few quick questions to clarify:");
+          await say(questions[0]);
+          return;
+        }
+        // If no clarifications, proceed to plan
         session.step = 6;
         dmState.set(userId, session);
         await say("Thanks! I'm generating your exact n8n build plan...");
         try {
           const plan = await generateN8nPlan(session.data);
           const summary = `Summary:\n- Description: ${session.data.description}\n- Trigger: ${session.data.trigger}\n- Services: ${session.data.services}\n- Output: ${session.data.output}\n- Constraints: ${session.data.constraints}`;
-          // Send summary then plan
           await say(summary);
-          // Slack messages have a max length; chunk if needed
           const chunks = [];
           const chunkSize = 3500;
-          for (let i = 0; i < plan.length; i += chunkSize) {
-            chunks.push(plan.slice(i, i + chunkSize));
-          }
-          for (const chunk of chunks) {
-            await say(chunk);
+          for (let i = 0; i < plan.length; i += chunkSize) chunks.push(plan.slice(i, i + chunkSize));
+          for (const chunk of chunks) await say(chunk);
+
+          // Write minimal n8n workflow JSON export
+          try {
+            const outDir = path.join(process.cwd(), "output");
+            if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
+            const workflow = buildMinimalN8nWorkflow(session.data, plan);
+            const filePath = path.join(outDir, "workflow.json");
+            fs.writeFileSync(filePath, JSON.stringify(workflow, null, 2));
+            await say(`Saved n8n workflow JSON to output/workflow.json on the server.`);
+          } catch (werr) {
+            console.error("write workflow error", werr);
           }
         } catch (e) {
-          console.error("anthropic plan error", e);
-          await say(
-            "Sorry, I had trouble generating the plan. Please try again."
-          );
+          console.error("plan error", e);
+          await say("Sorry, I had trouble generating the plan. Please try again.");
         } finally {
           dmState.delete(userId);
         }
