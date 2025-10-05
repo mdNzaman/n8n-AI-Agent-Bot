@@ -1,0 +1,252 @@
+"use strict";
+
+require("dotenv").config();
+const { App } = require("@slack/bolt");
+const Anthropic = require("@anthropic-ai/sdk");
+const OpenAI = require("openai");
+
+const app = new App({
+  token: process.env.SLACK_BOT_TOKEN,
+  appToken: process.env.SLACK_APP_LEVEL_TOKEN,
+  socketMode: true,
+});
+
+// In-memory DM session state keyed by user
+const dmState = new Map();
+
+// Anthropic client
+const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
+const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+
+async function generateN8nPlan(sessionData) {
+  const system =
+    "You are an expert n8n architect. Produce precise, unambiguous build instructions. Return only the plan, no chit-chat.";
+  const user = `Create a complete n8n build plan for this AI Agent request.
+
+Requirements:
+- Include each node to add in order
+- For every node: exact type, key configuration fields (names and values/placeholders), and credentials required
+- Mention any external API keys/credentials needed
+- Include any webhook URLs/Slack configs the user must set
+- Keep steps concrete and ready-to-build
+
+Context:
+- Description: ${sessionData.description}
+- Trigger: ${sessionData.trigger}
+- Services/APIs: ${sessionData.services}
+- Final Output: ${sessionData.output}
+- Constraints/Credentials: ${sessionData.constraints}
+
+Output format:
+1) Overview
+2) Nodes (ordered list): For each node -> Name, Type, Purpose, Config (fields with example values), Credentials
+3) Connections (which node to which)
+4) Environment/Secrets to set
+5) Testing steps
+`;
+
+  // Try Anthropic first
+  try {
+    const response = await anthropic.messages.create({
+      model: "claude-3-5-sonnet-latest",
+      max_tokens: 2000,
+      temperature: 0.2,
+      system,
+      messages: [{ role: "user", content: user }],
+    });
+
+    const content =
+      response &&
+      response.content &&
+      response.content[0] &&
+      response.content[0].type === "text"
+        ? response.content[0].text
+        : "Unable to generate plan.";
+    return content;
+  } catch (err) {
+    console.error("Anthropic error, attempting OpenAI fallback", err && err.message ? err.message : err);
+  }
+
+  // Fallback to OpenAI
+  try {
+    const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+    const completion = await openai.chat.completions.create({
+      model: "gpt-4o-mini",
+      temperature: 0.2,
+      messages: [
+        { role: "system", content: system },
+        { role: "user", content: user },
+      ],
+    });
+    const text =
+      completion.choices &&
+      completion.choices[0] &&
+      completion.choices[0].message &&
+      completion.choices[0].message.content
+        ? completion.choices[0].message.content
+        : "Unable to generate plan.";
+    return text;
+  } catch (e) {
+    console.error("OpenAI fallback failed", e && e.message ? e.message : e);
+    // Deterministic template-based plan as a last resort
+    const trigger = (sessionData.trigger || "").toLowerCase();
+    const services = (sessionData.services || "").toLowerCase();
+    const nodes = [];
+    if (trigger.includes("schedule")) {
+      nodes.push("1. Cron (Trigger)\n   - Type: Cron\n   - Config: Every day 08:00");
+    } else if (trigger.includes("slack")) {
+      nodes.push("1. Slack Trigger\n   - Type: Slack Trigger\n   - Config: Event app_mention");
+    } else if (trigger.includes("webhook")) {
+      nodes.push("1. Webhook (Trigger)\n   - Type: Webhook\n   - Config: POST /your-path");
+    } else {
+      nodes.push("1. Manual Trigger\n   - Type: Manual Trigger");
+    }
+    if (services.includes("gmail")) {
+      nodes.push("2. Gmail\n   - Type: Gmail\n   - Config: Get Many; Query label:Finance OR subject:Invoice/Statement");
+    } else if (services.includes("email")) {
+      nodes.push("2. Email Read IMAP\n   - Type: IMAP\n   - Config: INBOX; SUBJECT contains Invoice/Statement");
+    }
+    nodes.push("3. Function (Code)\n   - Purpose: Parse date, vendor, amount, invoice, currency");
+    nodes.push("4. IF (Dedup)\n   - Purpose: Skip if invoice exists in sheet");
+    if (services.includes("google sheets") || services.includes("sheet")) {
+      nodes.push("5. Google Sheets\n   - Type: Google Sheets\n   - Config: Append row to Finance sheet");
+    }
+    if (services.includes("slack")) {
+      nodes.push("6. Slack\n   - Type: Slack\n   - Config: Post summary to #finance");
+    }
+    return [
+      "1) Overview",
+      `Build an n8n workflow to: ${sessionData.description}`,
+      "",
+      "2) Nodes (ordered list)",
+      nodes.join("\n"),
+      "",
+      "3) Connections",
+      "Trigger -> Email -> Parse -> IF -> Sheets -> Slack",
+      "",
+      "4) Environment/Secrets",
+      "- Gmail/IMAP credentials, Google Sheets OAuth2, Slack Bot Token",
+      "- SHEET_ID=<your sheet id>",
+      "",
+      "5) Testing",
+      "- Run with sample emails; verify rows and summary",
+    ].join("\n");
+  }
+}
+
+// Respond to mentions to verify bot works
+app.event("app_mention", async ({ event, client, say, context }) => {
+  try {
+    const threadTs = event.thread_ts || event.ts;
+    await say({
+      text: "👋 I'm online. I'll guide you to build an n8n AI Agent. Tell me your idea in text or drop a voice note.",
+      thread_ts: threadTs,
+    });
+  } catch (err) {
+    console.error("app_mention error", err);
+  }
+});
+
+// Respond to direct messages as well
+app.message(async ({ message, say }) => {
+  try {
+    // Only auto-respond in DMs
+    if (message && message.channel_type === "im") {
+      const userId = message.user;
+      const text = (message.text || "").trim();
+
+      const session = dmState.get(userId) || { step: 0, data: {} };
+
+      if (session.step === 0) {
+        session.step = 1;
+        dmState.set(userId, session);
+        await say("Great! Briefly describe the AI Agent you want in n8n.");
+        return;
+      }
+
+      if (session.step === 1) {
+        session.data.description = text;
+        session.step = 2;
+        dmState.set(userId, session);
+        await say(
+          "What triggers this workflow? (e.g., Slack message, schedule, webhook)"
+        );
+        return;
+      }
+
+      if (session.step === 2) {
+        session.data.trigger = text;
+        session.step = 3;
+        dmState.set(userId, session);
+        await say(
+          "What external services or APIs are involved? (e.g., Google Sheets, Notion)"
+        );
+        return;
+      }
+
+      if (session.step === 3) {
+        session.data.services = text;
+        session.step = 4;
+        dmState.set(userId, session);
+        await say(
+          "What should be the final output? (e.g., Slack message, email, database write)"
+        );
+        return;
+      }
+
+      if (session.step === 4) {
+        session.data.output = text;
+        session.step = 5;
+        dmState.set(userId, session);
+        await say("Any constraints or credentials we should consider?");
+        return;
+      }
+
+      if (session.step === 5) {
+        session.data.constraints = text;
+        session.step = 6;
+        dmState.set(userId, session);
+        await say("Thanks! I'm generating your exact n8n build plan...");
+        try {
+          const plan = await generateN8nPlan(session.data);
+          const summary = `Summary:\n- Description: ${session.data.description}\n- Trigger: ${session.data.trigger}\n- Services: ${session.data.services}\n- Output: ${session.data.output}\n- Constraints: ${session.data.constraints}`;
+          // Send summary then plan
+          await say(summary);
+          // Slack messages have a max length; chunk if needed
+          const chunks = [];
+          const chunkSize = 3500;
+          for (let i = 0; i < plan.length; i += chunkSize) {
+            chunks.push(plan.slice(i, i + chunkSize));
+          }
+          for (const chunk of chunks) {
+            await say(chunk);
+          }
+        } catch (e) {
+          console.error("anthropic plan error", e);
+          await say(
+            "Sorry, I had trouble generating the plan. Please try again."
+          );
+        } finally {
+          dmState.delete(userId);
+        }
+        return;
+      }
+    }
+  } catch (err) {
+    console.error("dm message handler error", err);
+  }
+});
+
+// Start the app
+(async () => {
+  try {
+    await app.start();
+    console.log("⚡️ Slack Bolt app is running in Socket Mode!");
+    console.log(
+      "Scopes should include app_mentions:read, chat:write; events: app_mention, message.im"
+    );
+  } catch (error) {
+    console.error("Failed to start Slack app", error);
+    process.exit(1);
+  }
+})();
