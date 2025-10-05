@@ -274,6 +274,17 @@ app.message(async ({ message, say }) => {
           const chunkSize = 3500;
           for (let i = 0; i < plan.length; i += chunkSize) chunks.push(plan.slice(i, i + chunkSize));
           for (const chunk of chunks) await say(chunk);
+          // Write minimal n8n workflow JSON export (clarify path)
+          try {
+            const outDir = path.join(process.cwd(), "output");
+            if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
+            const workflow = buildMinimalN8nWorkflow(session.data, plan);
+            const filePath = path.join(outDir, "workflow.json");
+            fs.writeFileSync(filePath, JSON.stringify(workflow, null, 2));
+            await say(`Saved n8n workflow JSON to output/workflow.json on the server.`);
+          } catch (werr) {
+            console.error("write workflow (clarify) error", werr);
+          }
         } catch (e) {
           console.error('plan error post-clarify', e);
           await say('Sorry, I had trouble generating the plan. Please try again.');
@@ -328,30 +339,259 @@ function fetchSlackPrivateFile(url) {
 }
 
 function buildMinimalN8nWorkflow(data, planText) {
-  // Minimal valid n8n export structure with metadata and a placeholder node list
   const now = new Date().toISOString();
+
+  // Helper to create node with defaults
+  let nextId = 1;
+  const nid = () => String(nextId++);
+
+  // Decide trigger
+  const triggerText = (data.trigger || '').toLowerCase();
+  const useCron = triggerText.includes('schedule');
+  const useWebhook = triggerText.includes('webhook');
+  const triggerNode = useCron
+    ? {
+        id: nid(),
+        name: 'Cron',
+        type: 'n8n-nodes-base.cron',
+        typeVersion: 1,
+        position: [260, 200],
+        parameters: {
+          mode: 'everyDay',
+          // 08:00 placeholder; users can adjust in n8n UI
+          hours: 8,
+          minutes: 0,
+        },
+      }
+    : useWebhook
+    ? {
+        id: nid(),
+        name: 'Webhook',
+        type: 'n8n-nodes-base.webhook',
+        typeVersion: 1,
+        position: [260, 200],
+        parameters: {
+          httpMethod: 'POST',
+          path: 'your-path',
+          responseMode: 'onReceived',
+          responseData: 'allEntries',
+          options: {},
+        },
+      }
+    : {
+        id: nid(),
+        name: 'Manual Trigger',
+        type: 'n8n-nodes-base.manualTrigger',
+        typeVersion: 1,
+        position: [260, 200],
+        parameters: {},
+      };
+
+  // Gmail read/search
+  const gmailNode = {
+    id: nid(),
+    name: 'Gmail',
+    type: 'n8n-nodes-base.gmail',
+    typeVersion: 1,
+    position: [520, 200],
+    parameters: {
+      resource: 'message',
+      operation: 'getAll',
+      additionalFields: {
+        q: 'label:Finance OR subject:Invoice OR subject:Statement',
+        includeSpamTrash: false,
+        // Optional: from: 'me@example.com'
+      },
+    },
+  };
+
+  // Function parse
+  const functionNode = {
+    id: nid(),
+    name: 'Extract Email Details',
+    type: 'n8n-nodes-base.function',
+    typeVersion: 1,
+    position: [780, 200],
+    parameters: {
+      functionCode: `const email = $json;
+
+// Extract common headers
+const headers = (email.payload && email.payload.headers) || [];
+const getHeader = (n) => {
+  const h = headers.find(h => h.name === n);
+  return h ? h.value : '';
+};
+
+const dateHeader = getHeader('Date');
+const fromHeader = getHeader('From');
+
+let body = '';
+try {
+  if (email.payload && email.payload.parts) {
+    const txt = email.payload.parts.find(p => p.mimeType === 'text/plain');
+    body = (txt && txt.body && txt.body.data) || (email.payload.parts[0] && email.payload.parts[0].body && email.payload.parts[0].body.data) || '';
+  } else if (email.payload && email.payload.body && email.payload.body.data) {
+    body = email.payload.body.data;
+  }
+  body = Buffer.from(body, 'base64').toString('utf-8');
+} catch {}
+
+let vendor = (body.match(/Vendor:\s*(.*)/i) || [])[1] || '';
+let amount = (body.match(/Amount:\s*([0-9.,]+)/i) || [])[1] || '';
+let invoiceNumber = (body.match(/Invoice\s*Number:\s*([A-Za-z0-9-]+)/i) || [])[1] || '';
+let currency = (body.match(/Currency:\s*([A-Z]{3})/i) || [])[1] || '';
+
+return [{ json: {
+  date: (new Date(dateHeader || Date.now())).toISOString().split('T')[0],
+  sender: fromHeader,
+  vendor,
+  amount,
+  invoiceNumber,
+  currency,
+  emailId: email.id || ''
+}}];`
+    },
+  };
+
+  // Google Sheets Lookup
+  const gsLookup = {
+    id: nid(),
+    name: 'Google Sheets - Lookup',
+    type: 'n8n-nodes-base.googleSheets',
+    typeVersion: 3,
+    position: [1040, 200],
+    parameters: {
+      operation: 'lookup',
+      sheetId: '1abcDEF...',
+      range: 'Finance!A:Z',
+      lookupColumn: 'Invoice Number',
+      lookupValue: '={{$json["invoiceNumber"]}}',
+      returnAllMatches: false,
+    },
+  };
+
+  // IF node for dedup
+  const ifNode = {
+    id: nid(),
+    name: 'IF - Duplicate?',
+    type: 'n8n-nodes-base.if',
+    typeVersion: 2,
+    position: [1300, 200],
+    parameters: {
+      conditions: {
+        string: [
+          {
+            value1: '={{$json["0"] && $json["0"].rowIndex}}',
+            operation: 'isEmpty',
+          },
+        ],
+      },
+    },
+  };
+
+  // NoOp for duplicates (false branch)
+  const noopNode = {
+    id: nid(),
+    name: 'NoOp - Duplicate',
+    type: 'n8n-nodes-base.noOp',
+    typeVersion: 1,
+    position: [1560, 80],
+    parameters: {},
+  };
+
+  // Google Sheets Append (true branch)
+  const gsAppend = {
+    id: nid(),
+    name: 'Google Sheets - Append',
+    type: 'n8n-nodes-base.googleSheets',
+    typeVersion: 3,
+    position: [1560, 240],
+    parameters: {
+      operation: 'append',
+      sheetId: '1abcDEF...',
+      range: 'Finance!A:F',
+      options: {
+        valueInputMode: 'USER_ENTERED',
+      },
+      values: [
+        [
+          '={{$json["date"]}}',
+          '={{$json["sender"]}}',
+          '={{$json["vendor"]}}',
+          '={{$json["amount"]}}',
+          '={{$json["invoiceNumber"]}}',
+          '={{$json["currency"]}}',
+        ],
+      ],
+    },
+  };
+
+  // Slack summary
+  const slackNode = {
+    id: nid(),
+    name: 'Slack - Summary',
+    type: 'n8n-nodes-base.slack',
+    typeVersion: 3,
+    position: [1820, 240],
+    parameters: {
+      resource: 'message',
+      operation: 'post',
+      channel: '#finance',
+      text: 'Added invoice {{$json["invoiceNumber"]}} for {{$json["vendor"]}} amount {{$json["amount"]}} {{$json["currency"]}}',
+    },
+  };
+
+  const nodes = [
+    triggerNode,
+    gmailNode,
+    functionNode,
+    gsLookup,
+    ifNode,
+    noopNode,
+    gsAppend,
+    slackNode,
+  ];
+
+  // Build connections by node name
+  const connections = {
+    [triggerNode.name]: {
+      main: [[{ node: gmailNode.name, type: 'main', index: 0 }]],
+    },
+    [gmailNode.name]: {
+      main: [[{ node: functionNode.name, type: 'main', index: 0 }]],
+    },
+    [functionNode.name]: {
+      main: [[{ node: gsLookup.name, type: 'main', index: 0 }]],
+    },
+    [gsLookup.name]: {
+      main: [[{ node: ifNode.name, type: 'main', index: 0 }]],
+    },
+    [ifNode.name]: {
+      main: [
+        // true branch (no duplicate): index 0
+        [{ node: gsAppend.name, type: 'main', index: 0 }],
+        // false branch (duplicate): index 1
+        [{ node: noopNode.name, type: 'main', index: 0 }],
+      ],
+    },
+    [gsAppend.name]: {
+      main: [[{ node: slackNode.name, type: 'main', index: 0 }]],
+    },
+  };
+
   return {
     name: `AI Agent: ${truncateStr(data.description || 'workflow', 40)}`,
-    nodes: [
-      {
-        parameters: {},
-        id: "1",
-        name: "Start",
-        type: "n8n-nodes-base.manualTrigger",
-        typeVersion: 1,
-        position: [260, 300]
-      }
-    ],
-    connections: {},
+    nodes,
+    connections,
     active: false,
     settings: {},
     meta: {
       templateCredsSetup: [],
-      instanceId: "",
+      instanceId: '',
       createdAt: now,
-      planPreview: truncateStr(planText || '', 5000)
+      planPreview: truncateStr(planText || '', 5000),
     },
-    pinData: {}
+    pinData: {},
   };
 }
 
