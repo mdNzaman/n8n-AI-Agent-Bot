@@ -4,6 +4,7 @@ require("dotenv").config();
 const { App } = require("@slack/bolt");
 const Anthropic = require("@anthropic-ai/sdk");
 const OpenAI = require("openai");
+const { GoogleGenerativeAI } = require("@google/generative-ai");
 
 const app = new App({
   token: process.env.SLACK_BOT_TOKEN,
@@ -64,7 +65,10 @@ Output format:
         : "Unable to generate plan.";
     return content;
   } catch (err) {
-    console.error("Anthropic error, attempting OpenAI fallback", err && err.message ? err.message : err);
+    console.error(
+      "Anthropic error, attempting OpenAI fallback",
+      err && err.message ? err.message : err
+    );
   }
 
   // Fallback to OpenAI
@@ -88,31 +92,64 @@ Output format:
     return text;
   } catch (e) {
     console.error("OpenAI fallback failed", e && e.message ? e.message : e);
+    // Try Gemini as an additional fallback
+    try {
+      const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
+      const model = genAI.getGenerativeModel({ model: "gemini-2.0-flash" });
+      const prompt = `${system}\n\n${user}`;
+      const result = await model.generateContent(prompt);
+      const text =
+        result && result.response && result.response.text
+          ? result.response.text()
+          : null;
+      if (text) return text;
+    } catch (gerr) {
+      console.error(
+        "Gemini fallback failed",
+        gerr && gerr.message ? gerr.message : gerr
+      );
+    }
     // Deterministic template-based plan as a last resort
     const trigger = (sessionData.trigger || "").toLowerCase();
     const services = (sessionData.services || "").toLowerCase();
     const nodes = [];
     if (trigger.includes("schedule")) {
-      nodes.push("1. Cron (Trigger)\n   - Type: Cron\n   - Config: Every day 08:00");
+      nodes.push(
+        "1. Cron (Trigger)\n   - Type: Cron\n   - Config: Every day 08:00"
+      );
     } else if (trigger.includes("slack")) {
-      nodes.push("1. Slack Trigger\n   - Type: Slack Trigger\n   - Config: Event app_mention");
+      nodes.push(
+        "1. Slack Trigger\n   - Type: Slack Trigger\n   - Config: Event app_mention"
+      );
     } else if (trigger.includes("webhook")) {
-      nodes.push("1. Webhook (Trigger)\n   - Type: Webhook\n   - Config: POST /your-path");
+      nodes.push(
+        "1. Webhook (Trigger)\n   - Type: Webhook\n   - Config: POST /your-path"
+      );
     } else {
       nodes.push("1. Manual Trigger\n   - Type: Manual Trigger");
     }
     if (services.includes("gmail")) {
-      nodes.push("2. Gmail\n   - Type: Gmail\n   - Config: Get Many; Query label:Finance OR subject:Invoice/Statement");
+      nodes.push(
+        "2. Gmail\n   - Type: Gmail\n   - Config: Get Many; Query label:Finance OR subject:Invoice/Statement"
+      );
     } else if (services.includes("email")) {
-      nodes.push("2. Email Read IMAP\n   - Type: IMAP\n   - Config: INBOX; SUBJECT contains Invoice/Statement");
+      nodes.push(
+        "2. Email Read IMAP\n   - Type: IMAP\n   - Config: INBOX; SUBJECT contains Invoice/Statement"
+      );
     }
-    nodes.push("3. Function (Code)\n   - Purpose: Parse date, vendor, amount, invoice, currency");
+    nodes.push(
+      "3. Function (Code)\n   - Purpose: Parse date, vendor, amount, invoice, currency"
+    );
     nodes.push("4. IF (Dedup)\n   - Purpose: Skip if invoice exists in sheet");
     if (services.includes("google sheets") || services.includes("sheet")) {
-      nodes.push("5. Google Sheets\n   - Type: Google Sheets\n   - Config: Append row to Finance sheet");
+      nodes.push(
+        "5. Google Sheets\n   - Type: Google Sheets\n   - Config: Append row to Finance sheet"
+      );
     }
     if (services.includes("slack")) {
-      nodes.push("6. Slack\n   - Type: Slack\n   - Config: Post summary to #finance");
+      nodes.push(
+        "6. Slack\n   - Type: Slack\n   - Config: Post summary to #finance"
+      );
     }
     return [
       "1) Overview",
